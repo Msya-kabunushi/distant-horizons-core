@@ -23,6 +23,7 @@ import com.seibel.distanthorizons.core.render.renderer.IDebugRenderable;
 import com.seibel.distanthorizons.core.sql.dto.FullDataSourceV2DTO;
 import com.seibel.distanthorizons.core.util.LodUtil;
 import com.seibel.distanthorizons.core.util.ratelimiting.SupplierBasedRateLimiter;
+import com.seibel.distanthorizons.core.util.threading.DhThreadFactory;
 import com.seibel.distanthorizons.core.util.threading.ThreadPoolUtil;
 import com.seibel.distanthorizons.core.world.DhApiWorldProxy;
 import com.seibel.distanthorizons.core.wrapperInterfaces.minecraft.IMinecraftClientWrapper;
@@ -49,7 +50,16 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 	private static final int MAX_RETRY_ATTEMPTS = 3;
 	
 	protected static final long SHUTDOWN_TIMEOUT_SECONDS = 5;
-	
+
+	/**
+	 * サーバーに断られた場所（DHSupport のマップマスクの外など）は、この間は要求し直さない。<br>
+	 * 断られるとすぐ LodQuadTree が同じ場所を入れ直すので、待たないと 1 秒に何回も断られ続け、
+	 * そのたびにスタックトレースがログに出ていた（kabu.18 で直した）。
+	 */
+	private static final long REJECTED_RETRY_DELAY_MS = TimeUnit.MINUTES.toMillis(2);
+	private static final ScheduledExecutorService REJECTED_RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor(
+			new DhThreadFactory("DH-Rejected Request Retry", Thread.MIN_PRIORITY, true));
+
 	
 	
 	public final ClientNetworkState networkState;
@@ -59,6 +69,8 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 	private volatile CompletableFuture<Void> closingFuture = null;
 	
 	protected final ConcurrentHashMap<Long, NetRequestTask> waitingTasksBySectionPos = new ConcurrentHashMap<>();
+	/** 断られた場所と、もう一度要求してよくなる時刻（ms） */
+	private final ConcurrentHashMap<Long, Long> retryAfterMsBySectionPos = new ConcurrentHashMap<>();
 	/**
 	 * This semaphore prevents a given thread from accidentally locking on the same group
 	 * multiple times, as the semaphore is tied to the given thread. <br>
@@ -110,6 +122,21 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 	
 	public CompletableFuture<DataSourceRetrievalResult> submitRequest(long sectionPos, @Nullable Long clientTimestamp)
 	{
+		// 断られたばかりの場所は送らない。待ち時間が過ぎたら取り消して、呼んだ側にもう一度入れ直させる。
+		// waitingTasksBySectionPos には入れない（tick() は「待っている数 > 送っている数」なら送れるものがある前提のため）
+		Long retryAfterMs = this.retryAfterMsBySectionPos.get(sectionPos);
+		if (retryAfterMs != null)
+		{
+			long waitMs = retryAfterMs - System.currentTimeMillis();
+			if (waitMs > 0)
+			{
+				CompletableFuture<DataSourceRetrievalResult> parkedFuture = new CompletableFuture<>();
+				REJECTED_RETRY_SCHEDULER.schedule(() -> parkedFuture.cancel(false), waitMs, TimeUnit.MILLISECONDS);
+				return parkedFuture;
+			}
+			this.retryAfterMsBySectionPos.remove(sectionPos, retryAfterMs);
+		}
+
 		NetRequestTask requestEntry = this.waitingTasksBySectionPos.compute(sectionPos, (Long pos, NetRequestTask existingNetTask) ->
 		{
 			// ignore already queued tasks
@@ -267,8 +294,17 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 		}
 		catch (RequestRejectedException e)
 		{
-			LOGGER.info("Request rejected by the server, message: [" + e.getMessage() + "].");
-			requestTask.future.completeExceptionally(e);
+			long now = System.currentTimeMillis();
+			if (this.retryAfterMsBySectionPos.size() > 4096)
+			{
+				this.retryAfterMsBySectionPos.values().removeIf(retryAfterMs -> retryAfterMs <= now);
+			}
+			this.retryAfterMsBySectionPos.put(requestTask.pos, now + REJECTED_RETRY_DELAY_MS);
+
+			LOGGER.info("Request rejected by the server at [" + DhSectionPos.toString(requestTask.pos) + "], message: [" + e.getMessage() + "]. Not requesting it again for [" + TimeUnit.MILLISECONDS.toSeconds(REJECTED_RETRY_DELAY_MS) + "] seconds.");
+			// 取り消しにする（失敗にすると GeneratedFullDataSourceProvider がスタックトレース付きで ERROR を出す）。
+			// 取り消された場所は LodQuadTree が入れ直し、上の submitRequest で待たされる
+			requestTask.future.cancel(false);
 		}
 		catch (RateLimitedException e)
 		{
