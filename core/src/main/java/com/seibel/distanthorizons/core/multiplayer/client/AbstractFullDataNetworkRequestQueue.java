@@ -71,6 +71,11 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 	protected final ConcurrentHashMap<Long, NetRequestTask> waitingTasksBySectionPos = new ConcurrentHashMap<>();
 	/** 断られた場所と、もう一度要求してよくなる時刻（ms） */
 	private final ConcurrentHashMap<Long, Long> retryAfterMsBySectionPos = new ConcurrentHashMap<>();
+	/** 断られた数（REJECTED_LOG_INTERVAL_MS ごとに 1 行にまとめてログに出す。1 件ずつ出すとログがあふれる） */
+	private final AtomicInteger rejectedSinceLastLog = new AtomicInteger();
+	private volatile long lastRejectedLogMs = 0;
+	private volatile String lastRejectedMessage = "";
+	private static final long REJECTED_LOG_INTERVAL_MS = TimeUnit.MINUTES.toMillis(1);
 	/**
 	 * This semaphore prevents a given thread from accidentally locking on the same group
 	 * multiple times, as the semaphore is tied to the given thread. <br>
@@ -301,7 +306,16 @@ public abstract class AbstractFullDataNetworkRequestQueue implements IDebugRende
 			}
 			this.retryAfterMsBySectionPos.put(requestTask.pos, now + REJECTED_RETRY_DELAY_MS);
 
-			LOGGER.info("Request rejected by the server at [" + DhSectionPos.toString(requestTask.pos) + "], message: [" + e.getMessage() + "]. Not requesting it again for [" + TimeUnit.MILLISECONDS.toSeconds(REJECTED_RETRY_DELAY_MS) + "] seconds.");
+			// 1 件ずつは DEBUG に。INFO には 1 分に 1 行だけ、断られた数をまとめて出す
+			LOGGER.debug("Request rejected by the server at [" + DhSectionPos.toString(requestTask.pos) + "], message: [" + e.getMessage() + "].");
+			this.lastRejectedMessage = String.valueOf(e.getMessage());
+			int rejected = this.rejectedSinceLastLog.incrementAndGet();
+			if (now - this.lastRejectedLogMs >= REJECTED_LOG_INTERVAL_MS)
+			{
+				this.lastRejectedLogMs = now;
+				this.rejectedSinceLastLog.addAndGet(-rejected);
+				LOGGER.info("[" + rejected + "] requests were rejected by the server (last message: [" + this.lastRejectedMessage + "]). Not requesting those places again for [" + TimeUnit.MILLISECONDS.toSeconds(REJECTED_RETRY_DELAY_MS) + "] seconds.");
+			}
 			// 取り消しにする（失敗にすると GeneratedFullDataSourceProvider がスタックトレース付きで ERROR を出す）。
 			// 取り消された場所は LodQuadTree が入れ直し、上の submitRequest で待たされる
 			requestTask.future.cancel(false);
