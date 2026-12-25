@@ -35,6 +35,9 @@ import com.seibel.distanthorizons.coreapi.util.StringUtil;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -54,6 +57,27 @@ public class ClientOnlySaveStructure implements ISaveStructure
 	
 	
 	private final ConcurrentHashMap<ILevelWrapper, File> levelWrapperToFileMap = new ConcurrentHashMap<>();
+	
+	/**
+	 * kabu.21: リプレイ中に受け取った level key（ディメンション → キー）。
+	 * ReplayMod は動画の書き出しや時間の巻き戻しでリプレイを早送りで読み直し、そのとき鍵の通知が
+	 * DH の準備より先に流れて取りこぼす。鍵の無いワールドでも、同じリプレイで前に受け取った鍵のフォルダを使う。
+	 * 本物のサーバーにつないだら消す。
+	 */
+	private static final ConcurrentHashMap<String, String> REPLAY_LEVEL_KEYS = new ConcurrentHashMap<>();
+	
+	public static void rememberReplayLevelKey(String dimensionName, String serverKey, String levelKey)
+	{
+		if (!MC_CLIENT.connectedToReplay())
+		{
+			REPLAY_LEVEL_KEYS.clear();
+			return;
+		}
+		if (serverKey.isEmpty())
+		{
+			REPLAY_LEVEL_KEYS.put(dimensionName, levelKey);
+		}
+	}
 	
 	
 	
@@ -90,6 +114,21 @@ public class ClientOnlySaveStructure implements ISaveStructure
 				
 				// This world was identified by the server directly, so we can know for sure which folder to use.				
 				saveFolder = getSaveFolderByLevelId(serverKey, keyedClientLevel.getServerLevelKey());
+				
+				// kabu.21: リプレイでも、録画したサーバーで貯めた LOD を見られるように、
+				// 同じ level key のフォルダから REPLAY 側へ写す（元のフォルダには書き込まない）
+				if (MC_CLIENT.connectedToReplay() && REPLAY_SERVER_FOLDER_NAME.equals(serverKey))
+				{
+					seedReplayFolder(saveFolder, keyedClientLevel.getServerLevelKey());
+				}
+			}
+			else if (MC_CLIENT.connectedToReplay() && REPLAY_LEVEL_KEYS.containsKey(newLevelWrapper.getDimensionName()))
+			{
+				// kabu.21: 鍵を取りこぼしたリプレイの読み直し。前に受け取った鍵のフォルダを使う
+				String levelKey = REPLAY_LEVEL_KEYS.get(newLevelWrapper.getDimensionName());
+				LOGGER.info("Replay: level key was not received again, reusing [" + levelKey + "] for [" + newLevelWrapper.getDimensionName() + "].");
+				saveFolder = getSaveFolderByLevelId(REPLAY_SERVER_FOLDER_NAME, levelKey);
+				seedReplayFolder(saveFolder, levelKey);
 			}
 			else
 			{
@@ -179,6 +218,93 @@ public class ClientOnlySaveStructure implements ISaveStructure
 		return subDimSaveFolders;
 	}
 	
+	
+	/**
+	 * kabu.21: リプレイの保存先が空か古ければ、ほかのサーバーのフォルダのうち
+	 * 同じ level key で DB がいちばん新しいものを丸ごと写す。
+	 * リプレイ中に作られる LOD は写した先にだけ書かれ、元の（本番で使う）DB は変わらない。
+	 */
+	private static void seedReplayFolder(File replayFolder, String levelKey)
+	{
+		try
+		{
+			File serverDataRoot = new File(MC_SHARED.getInstallationDirectory(), SERVER_DATA_FOLDER_NAME);
+			File[] serverFolders = serverDataRoot.listFiles(File::isDirectory);
+			if (serverFolders == null)
+			{
+				return;
+			}
+			
+			String levelFolderName = levelKey.replaceAll(":", "@@");
+			File newestSource = null;
+			long newestTime = 0;
+			for (File serverFolder : serverFolders)
+			{
+				if (serverFolder.getName().equals(REPLAY_SERVER_FOLDER_NAME))
+				{
+					continue;
+				}
+				File database = new File(new File(serverFolder, levelFolderName), ISaveStructure.DATABASE_NAME);
+				long time = lastWriteTime(database);
+				if (database.isFile() && time > newestTime)
+				{
+					newestSource = database.getParentFile();
+					newestTime = time;
+				}
+			}
+			if (newestSource == null)
+			{
+				LOGGER.info("Replay: no saved LODs found for level key [" + levelKey + "], starting empty.");
+				return;
+			}
+			
+			File replayDatabase = new File(replayFolder, ISaveStructure.DATABASE_NAME);
+			if (replayDatabase.isFile() && lastWriteTime(replayDatabase) >= newestTime)
+			{
+				LOGGER.info("Replay: LODs for [" + levelKey + "] are already copied from [" + newestSource.getPath() + "].");
+				return;
+			}
+			
+			replayFolder.mkdirs();
+			// 前に写した DB の WAL などが残っていると新しい DB と混ざるので消してから写す
+			File[] oldFiles = replayFolder.listFiles(File::isFile);
+			if (oldFiles != null)
+			{
+				for (File oldFile : oldFiles)
+				{
+					if (oldFile.getName().startsWith(ISaveStructure.DATABASE_NAME))
+					{
+						Files.deleteIfExists(oldFile.toPath());
+					}
+				}
+			}
+			File[] sourceFiles = newestSource.listFiles(File::isFile);
+			if (sourceFiles != null)
+			{
+				for (File sourceFile : sourceFiles)
+				{
+					if (sourceFile.getName().startsWith(ISaveStructure.DATABASE_NAME))
+					{
+						Files.copy(sourceFile.toPath(), new File(replayFolder, sourceFile.getName()).toPath(), StandardCopyOption.REPLACE_EXISTING);
+					}
+				}
+			}
+			// 写した時刻ではなく元の時刻にそろえ、元が更新されたら次のリプレイで写し直す
+			replayDatabase.setLastModified(newestTime);
+			LOGGER.info("Replay: copied LODs for [" + levelKey + "] from [" + newestSource.getPath() + "].");
+		}
+		catch (IOException | RuntimeException e)
+		{
+			LOGGER.warn("Replay: could not copy saved LODs for [" + levelKey + "]: " + e);
+		}
+	}
+	
+	/** DB 本体と WAL のうち新しいほうの更新時刻（WAL にだけ書かれていることがあるため） */
+	private static long lastWriteTime(File database)
+	{
+		File wal = new File(database.getPath() + "-wal");
+		return Math.max(database.lastModified(), wal.lastModified());
+	}
 	
 	private static File getSaveFolderByLevelId(String folderName, String dimensionName)
 	{

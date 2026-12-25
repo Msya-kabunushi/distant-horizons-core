@@ -84,6 +84,7 @@ public class ClientPluginChannelApi
 		}
 		
 		LOGGER.info("Level init received for [" + msg.dimensionResourceLocation + "]: server key [" + msg.serverKey + "], level key [" + msg.levelKey + "]");
+		com.seibel.distanthorizons.core.file.structure.ClientOnlySaveStructure.rememberReplayLevelKey(msg.dimensionResourceLocation, msg.serverKey, msg.levelKey);
 		
 		RenderThreadTaskHandler.INSTANCE.queueRunningOnRenderThread("ClientPluginChannelApi onLevelInitMessage", () -> 
 		{
