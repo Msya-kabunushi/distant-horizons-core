@@ -1882,6 +1882,7 @@ public class Config
 						+ "If enabled, a chat message will be displayed when a replay is started \n"
 						+ "giving some basic information about how DH will function. \n"
 						+ "")
+					.setAppearance(EConfigEntryAppearance.ONLY_IN_FILE) // 株主鯖版: 案内は出さないので画面には出さない
 					.build();
 				
 				public static ConfigEntry<Boolean> showUpdateQueueOverloadedChatWarning = new ConfigEntry.Builder<Boolean>()
