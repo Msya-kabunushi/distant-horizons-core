@@ -28,7 +28,6 @@ import com.seibel.distanthorizons.api.methods.events.abstractEvents.*;
 import com.seibel.distanthorizons.core.api.internal.rendering.DhRenderState;
 import com.seibel.distanthorizons.core.dependencyInjection.ModAccessorInjector;
 import com.seibel.distanthorizons.core.enums.MinecraftTextFormat;
-import com.seibel.distanthorizons.core.file.structure.ClientOnlySaveStructure;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.logging.f3.F3Screen;
 import com.seibel.distanthorizons.core.network.messages.MessageRegistry;
@@ -68,7 +67,6 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapp
 import com.seibel.distanthorizons.core.logging.DhLogger;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import java.io.File;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -206,15 +204,7 @@ public class ClientApi
 			{
 				LOGGER.info("Replay on ClientServer mode connecting.");
 				
-				if (Config.Common.Logging.Warning.showReplayWarningOnStartup.get())
-				{
-					MC_CLIENT.sendChatMessage(LangUtil.translateOr("distanthorizons.message.replay.detected", MinecraftTextFormat.ORANGE + "Distant Horizons: Replay detected." + MinecraftTextFormat.CLEAR_FORMATTING));
-					MC_CLIENT.sendChatMessage(LangUtil.translateOr("distanthorizons.message.replay.warning", "DH may behave strangely or have missing functionality."));
-					MC_CLIENT.sendChatMessage(LangUtil.translateOr("distanthorizons.message.replay.location", "In order to use pre-generated LODs, put your DH database(s) in:"));
-					MC_CLIENT.sendChatMessage(MinecraftTextFormat.GRAY +".Minecraft" + File.separator + ClientOnlySaveStructure.SERVER_DATA_FOLDER_NAME + File.separator + ClientOnlySaveStructure.REPLAY_SERVER_FOLDER_NAME + File.separator + "DIMENSION_NAME"+ MinecraftTextFormat.CLEAR_FORMATTING);
-					MC_CLIENT.sendChatMessage(LangUtil.translateOr("distanthorizons.message.replay.disableHint", "This message can be disabled in DH's config under Advanced -> Logging."));
-					MC_CLIENT.sendChatMessage("");
-				}
+				// 株主鯖版: リプレイでは株主鯖で貯めた LOD を自動で写して使うので、「DB を REPLAY フォルダに置いて」という案内はチャットに出さない（kabu.21〜）
 			}
 			
 			
